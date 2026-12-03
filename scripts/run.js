@@ -221,6 +221,74 @@ var HR_ROLES = { hr: 1, admin: 1, ceo: 1 };
 // whether they're the direct approver at that stage — the original owner plus both CEO accounts.
 var CC_UIDS = ["DRcDoZia2uQmxvYXN5cM61JX5h23", "ExsAKxYnBDbxPnOjIskDCkUmh0x2", "UsPXNk2TjLhD4uWZa5jYGyDJtCm2"];
 
+// ---- Reading only what's needed (instead of .get() on whole collections every run) ----
+// Each approval-type collection (leaves, swapRequests, selfSwapRequests, otRequests) is read as:
+//   (1) docs created in the last LOOKBACK_DAYS (date-field range query), processed as before; plus
+//   (2) docs still pending, any age (status "in" query); plus
+//   (3) docs we saw pending last time that are now neither recent nor pending (= their status just
+//       changed, e.g. an old leave approved today) — fetched by id from system/telegramPendingWatch.
+// Docs older than LOOKBACK_DAYS are only acted on when their status differs from what the watch list
+// last recorded, so an old request is never re-notified after its dedup row (STALE_DAYS = 30) is
+// pruned. LOOKBACK_DAYS < STALE_DAYS keeps every in-window doc's dedup rows alive. All queries are
+// single-field, so no composite index is needed. The very first run (no watch doc yet) only records
+// what's pending, without sending anything for old docs (the old code already notified those).
+var LOOKBACK_DAYS = 25;
+function daysAgoISO(days){
+  var d = new Date(nowThai().getTime() - days * 24 * 60 * 60 * 1000);
+  return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+}
+var pendingWatch = null; // { data: {collectionName: {docId: status}}, staged: {}, dirty: bool }
+async function loadPendingWatch(){
+  var doc = await db.collection("system").doc("telegramPendingWatch").get();
+  pendingWatch = { data: doc.exists ? (doc.data() || {}) : {}, staged: {}, dirty: false };
+}
+function commitPendingWatch(name){
+  if(!pendingWatch || !pendingWatch.staged[name]) return;
+  pendingWatch.data[name] = pendingWatch.staged[name];
+  delete pendingWatch.staged[name];
+  pendingWatch.dirty = true;
+}
+async function savePendingWatch(){
+  if(!pendingWatch || !pendingWatch.dirty) return;
+  await db.collection("system").doc("telegramPendingWatch").set(pendingWatch.data);
+}
+function sameMap(a, b){
+  var ka = Object.keys(a), kb = Object.keys(b);
+  if(ka.length !== kb.length) return false;
+  for(var i = 0; i < ka.length; i++) if(a[ka[i]] !== b[ka[i]]) return false;
+  return true;
+}
+// Returns a snapshot-like object ({forEach, size}) of the docs that need processing.
+async function fetchRelevant(name, dateField, since, pendingStatuses){
+  var watch = pendingWatch ? (pendingWatch.data[name] || {}) : null;
+  var queries = [db.collection(name).where(dateField, ">=", since).get()];
+  if(pendingStatuses) queries.push(db.collection(name).where("status", "in", pendingStatuses).get());
+  var res = await Promise.all(queries);
+  var byId = {}, recent = {};
+  res[0].forEach(function(d){ byId[d.id] = d; recent[d.id] = true; });
+  if(res[1]) res[1].forEach(function(d){ byId[d.id] = d; });
+  if(watch){
+    var missing = Object.keys(watch).filter(function(id){ return !byId[id]; });
+    if(missing.length){
+      var docs = await db.getAll.apply(db, missing.map(function(id){ return db.collection(name).doc(id); }));
+      docs.forEach(function(d){ if(d.exists) byId[d.id] = d; });
+    }
+  }
+  var out = [], newWatch = {};
+  Object.keys(byId).forEach(function(id){
+    var d = byId[id], st = d.data().status;
+    if(pendingStatuses && pendingStatuses.indexOf(st) !== -1) newWatch[id] = st;
+    if(recent[id]){ out.push(d); return; }
+    if(watch && watch[id] !== undefined && watch[id] !== st) out.push(d);
+  });
+  // staged, not saved yet — main() commits it only after this collection's notifications succeeded,
+  // so a crash mid-send can't make us "forget" an old doc's status change.
+  if(pendingStatuses && pendingWatch && !sameMap(newWatch, watch)) pendingWatch.staged[name] = newWatch;
+  return { size: out.length, forEach: function(f){ out.forEach(f); } };
+}
+var PENDING_2STAGE = ["รออนุมัติ (หัวหน้าทีม)", "รออนุมัติ (HR)"];
+var PENDING_SWAP = ["รอเพื่อนยืนยัน", "รออนุมัติ"];
+
 // Separate from processReminders() above — does not touch or depend on the check-in/out shift reminders at all.
 // Notifies whoever is the current required approver (same chain as the app's canApprove()/requiredApproverUidFor()):
 // the requester's own supervisor while a leave is at "รออนุมัติ (หัวหน้าทีม)" (or every connected HR/admin/ceo if
@@ -231,7 +299,7 @@ var CC_UIDS = ["DRcDoZia2uQmxvYXN5cM61JX5h23", "ExsAKxYnBDbxPnOjIskDCkUmh0x2", "
 // only saw the later-stage message and assumed it was the first/only one.
 async function processLeaveNotifications(empSnap){
   var results = await Promise.all([
-    db.collection("leaves").get(),
+    fetchRelevant("leaves", "requestedAt", daysAgoISO(LOOKBACK_DAYS), PENDING_2STAGE),
     db.collection("telegramLeaveNotified").get()
   ]);
   var leaveSnap = results[0], notifiedSnap = results[1];
@@ -343,7 +411,7 @@ async function processLeaveNotifications(empSnap){
 // once the request reaches a final result. Owner gets a CC of every stage, same as leave notifications.
 async function processSwapNotifications(empSnap){
   var results = await Promise.all([
-    db.collection("swapRequests").get(),
+    fetchRelevant("swapRequests", "createdAt", daysAgoISO(LOOKBACK_DAYS), PENDING_SWAP),
     db.collection("telegramSwapNotified").get()
   ]);
   var swapSnap = results[0], notifiedSnap = results[1];
@@ -441,7 +509,7 @@ async function processSwapNotifications(empSnap){
 // every stage, same as leave notifications.
 async function processSelfSwapNotifications(empSnap){
   var results = await Promise.all([
-    db.collection("selfSwapRequests").get(),
+    fetchRelevant("selfSwapRequests", "createdAt", daysAgoISO(LOOKBACK_DAYS), PENDING_2STAGE),
     db.collection("telegramSelfSwapNotified").get()
   ]);
   var reqSnap = results[0], notifiedSnap = results[1];
@@ -550,7 +618,7 @@ async function processOtNotifications(empSnap){
   var lookbackISO = lookback.getUTCFullYear() + "-" + pad2(lookback.getUTCMonth() + 1) + "-" + pad2(lookback.getUTCDate());
   var since = lookbackISO > OT_NOTIFY_START ? lookbackISO : OT_NOTIFY_START;
   var results = await Promise.all([
-    db.collection("otRequests").where("requestedAt", ">=", since).get(),
+    fetchRelevant("otRequests", "requestedAt", since, PENDING_2STAGE),
     db.collection("telegramOtNotified").get()
   ]);
   var otSnap = results[0], notifiedSnap = results[1];
@@ -648,7 +716,7 @@ async function processOtNotifications(empSnap){
 // company announcement (dedup via telegramAnnouncementNotified, keyed by announcement+employee).
 async function processAnnouncementNotifications(empSnap){
   var results = await Promise.all([
-    db.collection("announcements").get(),
+    fetchRelevant("announcements", "createdAt", Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000, null),
     db.collection("telegramAnnouncementNotified").get()
   ]);
   var annSnap = results[0], notifiedSnap = results[1];
@@ -684,6 +752,89 @@ async function processAnnouncementNotifications(empSnap){
   await Promise.all(jobs);
 }
 
+// Live slot not started on time: once a liveSlots round is LIVE_LATE_MIN past its schedStart and the
+// host still hasn't pressed "เริ่มไลฟ์" (actualStart empty), tell the host + their team lead
+// (supervisorId; every connected HR/admin/ceo instead if they have no supervisor). Once per round:
+// the slot doc gets lateAlertFor = "<date> <schedStart>", so a rescheduled start time can alert again.
+// Skipped: started slots, deleted (cancelled) slots, inactive hosts, hosts on an approved leave that
+// day, and hosts whose day is off (same isDayOff() as the check-in reminders). Reads only today's
+// slots (plus yesterday's during 00:00–00:59, for rounds that start just before midnight); leaves /
+// overrides / holidays are read only when there's actually a late slot to check.
+var LIVE_LATE_MIN = 10;
+function hhmmToMin(s){ var p = String(s || "").split(":"); return (+p[0]) * 60 + (+p[1] || 0); }
+async function processLiveLate(empSnap){
+  var today = todayISO(), nowMin = nowMinutes();
+  var dates = [today];
+  if(nowMin < 60) dates.push(daysAgoISO(1));
+  var slotSnap = await db.collection("liveSlots").where("date", "in", dates).get();
+
+  var empById = {}, hrTargets = [];
+  empSnap.forEach(function(doc){
+    var e = Object.assign({ id: doc.id }, doc.data());
+    empById[e.id] = e;
+    if(HR_ROLES[e.role] && e.telegramChatId && e.active !== false) hrTargets.push(e);
+  });
+
+  var late = [];
+  slotSnap.forEach(function(doc){
+    var s = Object.assign({ id: doc.id }, doc.data());
+    if(s.actualStart || !s.schedStart || !s.schedEnd) return;
+    var key = s.date + " " + s.schedStart;
+    if(s.lateAlertFor === key) return;
+    var start = hhmmToMin(s.schedStart) - (s.date === today ? 0 : 1440);
+    var span = hhmmToMin(s.schedEnd) - hhmmToMin(s.schedStart);
+    if(span <= 0) span += 1440;
+    var elapsed = nowMin - start;
+    if(elapsed < LIVE_LATE_MIN || elapsed >= span) return; // not late yet, or the round is already over
+    var emp = empById[s.empId];
+    if(!emp || emp.active === false) return;
+    s._key = key; s._elapsed = elapsed;
+    late.push(s);
+  });
+  if(!late.length) return;
+
+  var empIds = late.map(function(s){ return s.empId; }).filter(function(v, i, a){ return a.indexOf(v) === i; }).slice(0, 30);
+  var extra = await Promise.all([
+    db.collection("leaves").where("empId", "in", empIds).get(),
+    db.collection("shiftOverrides").where("date", "in", dates).get(),
+    db.collection("holidays").where("date", "in", dates).get()
+  ]);
+  var leaves = [];
+  extra[0].forEach(function(doc){ var l = doc.data(); if(l.status === "อนุมัติแล้ว") leaves.push(l); });
+  var overridesByKey = {};
+  extra[1].forEach(function(doc){ var o = doc.data(); overridesByKey[o.empId + "_" + o.date] = o; });
+  var holidaySet = {};
+  extra[2].forEach(function(doc){ holidaySet[doc.data().date] = true; });
+
+  var jobs = [];
+  late.forEach(function(s){
+    var emp = empById[s.empId];
+    var onLeave = leaves.some(function(l){ return l.empId === s.empId && l.start <= s.date && s.date <= (l.end || l.start); });
+    if(onLeave || isDayOff(emp, s.date, overridesByKey, holidaySet)) return;
+
+    var name = emp.nickname || emp.name;
+    var round = "รอบ " + s.schedStart + "–" + s.schedEnd + " (" + (s.channels || []).join(" + ") + (s.shop ? " · " + s.shop : "") + ")";
+    var sends = [], sentTo = {};
+    function send(chatId, text){
+      if(!chatId || sentTo[chatId]) return;
+      sentTo[chatId] = true;
+      sends.push(tgCall("sendMessage", { chat_id: chatId, text: text }));
+    }
+    send(emp.telegramChatId, "⏰ ยังไม่ได้กด \"เริ่มไลฟ์\"\n" + round + " เลยเวลาเริ่มมา " + s._elapsed + " นาทีแล้ว\nถ้าเริ่มไลฟ์แล้ว กด \"เริ่มไลฟ์\" ในแอป HR Betafit ด้วยนะครับ");
+    var leadText = "⏰ " + name + " ยังไม่กด \"เริ่มไลฟ์\"\n" + round + " เลยเวลาเริ่มมา " + s._elapsed + " นาทีแล้ว";
+    if(emp.supervisorId){
+      var lead = empById[emp.supervisorId];
+      if(lead) send(lead.telegramChatId, leadText);
+    } else {
+      hrTargets.forEach(function(t){ send(t.telegramChatId, leadText + "\n(ไม่มีหัวหน้าทีม จึงแจ้ง HR)"); });
+    }
+    jobs.push(Promise.all(sends).then(function(){
+      return db.collection("liveSlots").doc(s.id).update({ lateAlertFor: s._key, lateAlertAt: new Date().toISOString() });
+    }));
+  });
+  await Promise.all(jobs);
+}
+
 // Dedup collections (telegramXNotified, telegramReminders) are never written to more than once per
 // key, but nothing ever deleted them — after weeks of running every ~1-2 minutes, they grew into the
 // biggest share of this project's daily Firestore read quota, since every run used to .get() each one
@@ -701,9 +852,9 @@ async function pruneStale(collectionName, dateField){
 }
 
 // processLeaveNotifications/processSwapNotifications/processSelfSwapNotifications/
-// processAnnouncementNotifications each .get() their whole source collection (leaves,
+// processAnnouncementNotifications used to .get() their whole source collection (leaves,
 // swapRequests, selfSwapRequests, announcements — none of these are pruned, unlike the
-// dedup collections above) plus their whole dedup collection, every single run. At a
+// dedup collections above; now narrowed by fetchRelevant()) plus their whole dedup collection, every single run. At a
 // 5-minute cron interval that's 288 full reads of each/day and was enough by itself to hit
 // the Firestore free-tier daily read quota ("Quota exceeded", gRPC code 8) on 2026-11-25.
 // These four aren't time-critical the way check-in/out reminders are (a few minutes'
@@ -754,21 +905,35 @@ async function shouldRunHeavy(){
     runHeavy = await shouldRunHeavy();
   }catch(e){ console.error("heavy gate error", e); }
 
+  try{
+    await processLiveLate(empSnap);
+  }catch(e){ console.error("live late error", e); }
+
   if(runHeavy){
     try{
+      await loadPendingWatch();
+    }catch(e){ console.error("pending watch load error", e); pendingWatch = null; }
+    try{
       await processLeaveNotifications(empSnap);
+      commitPendingWatch("leaves");
     }catch(e){ console.error("leave notification error", e); }
     try{
       await processSwapNotifications(empSnap);
+      commitPendingWatch("swapRequests");
     }catch(e){ console.error("swap notification error", e); }
     try{
       await processSelfSwapNotifications(empSnap);
+      commitPendingWatch("selfSwapRequests");
     }catch(e){ console.error("self-swap notification error", e); }
     try{
       await processAnnouncementNotifications(empSnap);
     }catch(e){ console.error("announcement notification error", e); }
     try{
       await processOtNotifications(empSnap);
+      commitPendingWatch("otRequests");
     }catch(e){ console.error("OT notification error", e); }
+    try{
+      await savePendingWatch();
+    }catch(e){ console.error("pending watch save error", e); }
   }
 })();
