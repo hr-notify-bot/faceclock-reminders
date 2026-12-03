@@ -534,6 +534,116 @@ async function processSelfSwapNotifications(empSnap){
   await Promise.all(jobs);
 }
 
+// OT requests (otRequests) — same two-stage approval chain and same message routing as leaves:
+// the requester's supervisor while "รออนุมัติ (หัวหน้าทีม)" (every connected HR/admin/ceo if the
+// requester has no supervisor), then every connected HR/admin/ceo at "รออนุมัติ (HR)", then the
+// requester once it reaches "อนุมัติแล้ว"/"ไม่อนุมัติ". CC_UIDS get a copy of every stage.
+// Only requests made on/after OT_NOTIFY_START (the day this was switched on) are considered, so the
+// first run doesn't flood everyone with every OT request ever made — and only the last
+// OT_LOOKBACK_DAYS of those, so a request is never re-notified after its dedup row is pruned
+// (STALE_DAYS = 30). requestedAt is a "YYYY-MM-DD" string, so a single-field range query works
+// without a composite index and keeps this cheap on the daily read quota.
+var OT_NOTIFY_START = "2026-12-03";
+var OT_LOOKBACK_DAYS = 25;
+async function processOtNotifications(empSnap){
+  var lookback = new Date(nowThai().getTime() - OT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  var lookbackISO = lookback.getUTCFullYear() + "-" + pad2(lookback.getUTCMonth() + 1) + "-" + pad2(lookback.getUTCDate());
+  var since = lookbackISO > OT_NOTIFY_START ? lookbackISO : OT_NOTIFY_START;
+  var results = await Promise.all([
+    db.collection("otRequests").where("requestedAt", ">=", since).get(),
+    db.collection("telegramOtNotified").get()
+  ]);
+  var otSnap = results[0], notifiedSnap = results[1];
+
+  var empById = {};
+  var hrTargets = [];
+  empSnap.forEach(function(doc){
+    var e = Object.assign({ id: doc.id }, doc.data());
+    empById[e.id] = e;
+    if(HR_ROLES[e.role] && e.telegramChatId) hrTargets.push(e);
+  });
+
+  var notified = {};
+  notifiedSnap.forEach(function(doc){
+    var n = doc.data();
+    notified[n.otId + "_" + n.status + "_" + n.targetEmpId] = true;
+  });
+
+  var jobs = [];
+
+  function sendAndMark(ot, chatId, targetEmpId, text){
+    var key = ot.id + "_" + ot.status + "_" + targetEmpId;
+    if(notified[key]) return;
+    notified[key] = true; // guard against sending twice within the same run
+    jobs.push(
+      tgCall("sendMessage", { chat_id: chatId, text: text }).then(function(){
+        return db.collection("telegramOtNotified").add({ otId: ot.id, status: ot.status, targetEmpId: targetEmpId, sentAt: new Date().toISOString() });
+      })
+    );
+  }
+
+  // Same excludeIds behaviour as ccOwner() in processLeaveNotifications().
+  function ccOwner(ot, text, excludeIds){
+    excludeIds = excludeIds || [];
+    CC_UIDS.forEach(function(uid){
+      if(excludeIds.indexOf(uid) !== -1) return;
+      var cc = empById[uid];
+      if(!cc || !cc.telegramChatId) return;
+      sendAndMark(ot, cc.telegramChatId, "CC_" + uid, "👁 (สำเนาแจ้งเตือน)\n" + text);
+    });
+  }
+
+  function otDesc(ot){
+    return "OT วันที่ " + ot.date + " เวลา " + ot.start + "–" + ot.end + " น. (คิด " + ot.hours + " ชม." + (ot.dayType === "holiday" ? " · วันหยุด" : "") + ")";
+  }
+
+  function notifyTarget(ot, target, requesterName, stageText, ccStageText, excludeIds){
+    var head = "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-");
+    sendAndMark(ot, target.telegramChatId, target.id, head + "\n" + stageText + " — เข้าแอป HR Betafit แท็บ OT เพื่ออนุมัติครับ");
+    ccOwner(ot, head + "\nสถานะ: " + ccStageText, excludeIds || [target.id]);
+  }
+
+  function notifyRequesterResult(ot, requester){
+    var ok = ot.status === "อนุมัติแล้ว";
+    var text = ok
+      ? ("✅ คำขอ " + otDesc(ot) + " ของคุณได้รับการอนุมัติแล้วครับ")
+      : ("❌ คำขอ " + otDesc(ot) + " ของคุณไม่ได้รับการอนุมัติครับ");
+    if(requester.telegramChatId) sendAndMark(ot, requester.telegramChatId, requester.id, text);
+    var requesterName = requester.nickname || requester.name;
+    ccOwner(ot, (ok ? "✅ " : "❌ ") + requesterName + " — คำขอ " + otDesc(ot) + " " + (ok ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ"), [requester.id]);
+  }
+
+  otSnap.forEach(function(doc){
+    var ot = Object.assign({ id: doc.id }, doc.data());
+    var requester = empById[ot.empId];
+    if(!requester) return;
+
+    if(ot.status === "อนุมัติแล้ว" || ot.status === "ไม่อนุมัติ"){
+      notifyRequesterResult(ot, requester);
+      return;
+    }
+    if(ot.status !== "รออนุมัติ (หัวหน้าทีม)" && ot.status !== "รออนุมัติ (HR)") return;
+    var requesterName = requester.nickname || requester.name;
+
+    if(ot.status === "รออนุมัติ (HR)"){
+      var hrIds = hrTargets.map(function(t){ return t.id; });
+      hrTargets.forEach(function(t){ notifyTarget(ot, t, requesterName, "รอ HR อนุมัติ", "รอ HR อนุมัติ", hrIds); });
+      return;
+    }
+    // รออนุมัติ (หัวหน้าทีม)
+    if(requester.supervisorId){
+      var supervisor = empById[requester.supervisorId];
+      if(supervisor && supervisor.telegramChatId) notifyTarget(ot, supervisor, requesterName, "รอคุณอนุมัติในฐานะหัวหน้าทีม", "รอหัวหน้าทีมอนุมัติ");
+      else ccOwner(ot, "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-") + "\nสถานะ: รอหัวหน้าทีมอนุมัติ");
+    } else {
+      var hrIds2 = hrTargets.map(function(t){ return t.id; });
+      hrTargets.forEach(function(t){ notifyTarget(ot, t, requesterName, "ไม่มีหัวหน้าทีม รอคุณอนุมัติในฐานะ HR", "ไม่มีหัวหน้าทีม รอ HR อนุมัติ", hrIds2); });
+    }
+  });
+
+  await Promise.all(jobs);
+}
+
 // Separate from the functions above — notifies every connected, active employee once per new
 // company announcement (dedup via telegramAnnouncementNotified, keyed by announcement+employee).
 async function processAnnouncementNotifications(empSnap){
@@ -623,6 +733,7 @@ async function shouldRunHeavy(){
       pruneStale("telegramSwapNotified", "sentAt"),
       pruneStale("telegramSelfSwapNotified", "sentAt"),
       pruneStale("telegramAnnouncementNotified", "sentAt"),
+      pruneStale("telegramOtNotified", "sentAt"),
       pruneStale("telegramReminders", "sentAt")
     ]);
   }catch(e){ console.error("prune error", e); }
@@ -656,5 +767,8 @@ async function shouldRunHeavy(){
     try{
       await processAnnouncementNotifications(empSnap);
     }catch(e){ console.error("announcement notification error", e); }
+    try{
+      await processOtNotifications(empSnap);
+    }catch(e){ console.error("OT notification error", e); }
   }
 })();
