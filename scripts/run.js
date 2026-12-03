@@ -755,12 +755,17 @@ async function processAnnouncementNotifications(empSnap){
 // Live slot not started on time: once a liveSlots round is LIVE_LATE_MIN past its schedStart and the
 // host still hasn't pressed "เริ่มไลฟ์" (actualStart empty), tell the host + their team lead
 // (supervisorId; every connected HR/admin/ceo instead if they have no supervisor). Once per round:
-// the slot doc gets lateAlertFor = "<date> <schedStart>", so a rescheduled start time can alert again.
+// a row in telegramLiveLateNotified (doc id = slotId_date_schedStart), so a rescheduled start time can
+// alert again. NOT stored on the liveSlots doc itself: firestore.rules liveSlotKeysOk() uses
+// keys().hasOnly([...]), so any extra field there makes HR/team-lead edits of that slot permission-denied.
+// Slots that still carry the old lateAlertFor/lateAlertAt fields (written by the first version of this
+// function on 2026-12-03) get those fields removed here, so they become editable again.
 // Skipped: started slots, deleted (cancelled) slots, inactive hosts, hosts on an approved leave that
 // day, and hosts whose day is off (same isDayOff() as the check-in reminders). Reads only today's
 // slots (plus yesterday's during 00:00–00:59, for rounds that start just before midnight); leaves /
 // overrides / holidays are read only when there's actually a late slot to check.
 var LIVE_LATE_MIN = 10;
+function lateDocId(slotId, key){ return slotId + "_" + String(key).replace(/[^0-9]/g, ""); }
 function hhmmToMin(s){ var p = String(s || "").split(":"); return (+p[0]) * 60 + (+p[1] || 0); }
 async function processLiveLate(empSnap){
   var today = todayISO(), nowMin = nowMinutes();
@@ -775,12 +780,21 @@ async function processLiveLate(empSnap){
     if(HR_ROLES[e.role] && e.telegramChatId && e.active !== false) hrTargets.push(e);
   });
 
-  var late = [];
+  var late = [], cleanup = [];
   slotSnap.forEach(function(doc){
     var s = Object.assign({ id: doc.id }, doc.data());
+    if(s.lateAlertFor !== undefined || s.lateAlertAt !== undefined){
+      var legacyKey = s.lateAlertFor;
+      cleanup.push(db.collection("liveSlots").doc(s.id).update({
+        lateAlertFor: admin.firestore.FieldValue.delete(), lateAlertAt: admin.firestore.FieldValue.delete()
+      }).then(function(){
+        if(!legacyKey) return;
+        return db.collection("telegramLiveLateNotified").doc(lateDocId(s.id, legacyKey)).set({ slotId: s.id, key: legacyKey, sentAt: s.lateAlertAt || new Date().toISOString() });
+      }));
+      if(legacyKey === s.date + " " + s.schedStart) return; // already alerted for this start time
+    }
     if(s.actualStart || !s.schedStart || !s.schedEnd) return;
     var key = s.date + " " + s.schedStart;
-    if(s.lateAlertFor === key) return;
     var start = hhmmToMin(s.schedStart) - (s.date === today ? 0 : 1440);
     var span = hhmmToMin(s.schedEnd) - hhmmToMin(s.schedStart);
     if(span <= 0) span += 1440;
@@ -791,6 +805,12 @@ async function processLiveLate(empSnap){
     s._key = key; s._elapsed = elapsed;
     late.push(s);
   });
+  await Promise.all(cleanup);
+  if(!late.length) return;
+
+  // already alerted? (one doc read per late slot — only runs when something is actually late)
+  var sentDocs = await db.getAll.apply(db, late.map(function(s){ return db.collection("telegramLiveLateNotified").doc(lateDocId(s.id, s._key)); }));
+  late = late.filter(function(s, i){ return !sentDocs[i].exists; });
   if(!late.length) return;
 
   var empIds = late.map(function(s){ return s.empId; }).filter(function(v, i, a){ return a.indexOf(v) === i; }).slice(0, 30);
@@ -829,7 +849,7 @@ async function processLiveLate(empSnap){
       hrTargets.forEach(function(t){ send(t.telegramChatId, leadText + "\n(ไม่มีหัวหน้าทีม จึงแจ้ง HR)"); });
     }
     jobs.push(Promise.all(sends).then(function(){
-      return db.collection("liveSlots").doc(s.id).update({ lateAlertFor: s._key, lateAlertAt: new Date().toISOString() });
+      return db.collection("telegramLiveLateNotified").doc(lateDocId(s.id, s._key)).set({ slotId: s.id, key: s._key, sentAt: new Date().toISOString() });
     }));
   });
   await Promise.all(jobs);
@@ -885,6 +905,7 @@ async function shouldRunHeavy(){
       pruneStale("telegramSelfSwapNotified", "sentAt"),
       pruneStale("telegramAnnouncementNotified", "sentAt"),
       pruneStale("telegramOtNotified", "sentAt"),
+      pruneStale("telegramLiveLateNotified", "sentAt"),
       pruneStale("telegramReminders", "sentAt")
     ]);
   }catch(e){ console.error("prune error", e); }
