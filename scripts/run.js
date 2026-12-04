@@ -117,9 +117,17 @@ async function processReminders(empSnap){
     db.collection("shiftOverrides").where("date", "==", date).get(),
     db.collection("attendance").where("date", "==", date).get(),
     db.collection("telegramReminders").where("date", "==", date).get(),
-    db.collection("holidays").get()
+    db.collection("holidays").get(),
+    // ใบลาที่ยังไม่หมดช่วงลา (end >= วันนี้) — single-field query ไม่ต้องสร้าง index; กรองอนุมัติแล้ว + start <= วันนี้ ในโค้ด
+    db.collection("leaves").where("end", ">=", date).get()
   ]);
-  var overSnap = results[0], attSnap = results[1], remindedSnap = results[2], holidaySnap = results[3];
+  var overSnap = results[0], attSnap = results[1], remindedSnap = results[2], holidaySnap = results[3], leaveSnap = results[4];
+  // คนที่ลาวันนี้ (ใบลาอนุมัติแล้ว) — ไม่ต้องเตือนสแกน และไม่นับว่าขาดสแกน (เดิมไม่ได้เช็ค ทำให้คนลาโดนเตือนทุกวัน)
+  var onLeaveToday = {};
+  leaveSnap.forEach(function(doc){
+    var l = doc.data();
+    if(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end) onLeaveToday[l.empId] = true;
+  });
 
   var empById = {};
   empSnap.forEach(function(doc){ empById[doc.id] = Object.assign({ id: doc.id }, doc.data()); });
@@ -171,6 +179,7 @@ async function processReminders(empSnap){
     if(emp.role === "ceo") return; // CEO is the owner — not expected to clock in/out, so no personal shift reminders
     if(emp.dailyOnly && !overridesByKey[emp.id + "_" + date]) return; // no shift set today, nothing to remind about
     if(isDayOff(emp, date, overridesByKey, holidaySet)) return; // today is this employee's day off, nothing to remind about
+    if(onLeaveToday[emp.id]) return; // on an approved leave today — not expected to scan
 
     var eff = effectiveShift(emp, overridesByKey, date);
     var rec = attByEmp[emp.id];
