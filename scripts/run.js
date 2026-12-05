@@ -117,7 +117,8 @@ async function processReminders(empSnap){
     db.collection("shiftOverrides").where("date", "==", date).get(),
     db.collection("attendance").where("date", "==", date).get(),
     db.collection("telegramReminders").where("date", "==", date).get(),
-    db.collection("holidays").get(),
+    // only today matters here (holidaySet is checked for `date` only) — reading the whole collection every run cost one read per holiday
+    db.collection("holidays").where("date", "==", date).get(),
     // ใบลาที่ยังไม่หมดช่วงลา (end >= วันนี้) — single-field query ไม่ต้องสร้าง index; กรองอนุมัติแล้ว + start <= วันนี้ ในโค้ด
     db.collection("leaves").where("end", ">=", date).get()
   ]);
@@ -893,6 +894,8 @@ async function pruneStale(collectionName, dateField){
 // its queries are already date-filtered (cheap) and its 15-minute before/after window
 // depends on the short cron interval to reliably catch each shift's deadline.
 var HEAVY_INTERVAL_MIN = 15;
+var NIGHT_PAUSE_START_MIN = 1 * 60;       // 01:00
+var NIGHT_PAUSE_END_MIN = 5 * 60 + 30;    // 05:30
 async function shouldRunHeavy(){
   var ref = db.collection("system").doc("telegramHeavyGate");
   var doc = await ref.get();
@@ -907,17 +910,11 @@ async function shouldRunHeavy(){
     await processRegistrations();
   }catch(e){ console.error("registration error", e); }
 
-  try{
-    await Promise.all([
-      pruneStale("telegramLeaveNotified", "sentAt"),
-      pruneStale("telegramSwapNotified", "sentAt"),
-      pruneStale("telegramSelfSwapNotified", "sentAt"),
-      pruneStale("telegramAnnouncementNotified", "sentAt"),
-      pruneStale("telegramOtNotified", "sentAt"),
-      pruneStale("telegramLiveLateNotified", "sentAt"),
-      pruneStale("telegramReminders", "sentAt")
-    ]);
-  }catch(e){ console.error("prune error", e); }
+  // Night pause: nobody starts/ends a shift or goes live between 01:00 and 05:30 (Thai time), but every
+  // 5-minute run still cost ~80 reads (~1K/hour, ~6K/night). Only registrations keep running (1 read).
+  // Ends at 05:30, not 06:00, so a 06:00 shift's "before" reminder window (from 05:50) is still caught.
+  var nm = nowMinutes();
+  if(nm >= NIGHT_PAUSE_START_MIN && nm < NIGHT_PAUSE_END_MIN){ console.log("night pause, skipping"); return; }
 
   // employees is read by every function below — fetched once here and passed in, instead of each
   // function re-reading the whole collection independently (was 5x the necessary reads every run).
@@ -940,6 +937,17 @@ async function shouldRunHeavy(){
   }catch(e){ console.error("live late error", e); }
 
   if(runHeavy){
+    try{
+      await Promise.all([
+        pruneStale("telegramLeaveNotified", "sentAt"),
+        pruneStale("telegramSwapNotified", "sentAt"),
+        pruneStale("telegramSelfSwapNotified", "sentAt"),
+        pruneStale("telegramAnnouncementNotified", "sentAt"),
+        pruneStale("telegramOtNotified", "sentAt"),
+        pruneStale("telegramLiveLateNotified", "sentAt"),
+        pruneStale("telegramReminders", "sentAt")
+      ]);
+    }catch(e){ console.error("prune error", e); }
     try{
       await loadPendingWatch();
     }catch(e){ console.error("pending watch load error", e); pendingWatch = null; }
