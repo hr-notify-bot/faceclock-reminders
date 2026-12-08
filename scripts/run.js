@@ -894,15 +894,105 @@ async function pruneStale(collectionName, dateField){
 // its queries are already date-filtered (cheap) and its 15-minute before/after window
 // depends on the short cron interval to reliably catch each shift's deadline.
 var HEAVY_INTERVAL_MIN = 15;
+var heavyGateData = null; // system/telegramHeavyGate as read by shouldRunHeavy() this run — reused by processAbsences() so it costs no extra read
 var NIGHT_PAUSE_START_MIN = 1 * 60;       // 01:00
 var NIGHT_PAUSE_END_MIN = 5 * 60 + 30;    // 05:30
 async function shouldRunHeavy(){
   var ref = db.collection("system").doc("telegramHeavyGate");
   var doc = await ref.get();
-  var last = doc.exists ? (doc.data().lastRunAt || 0) : 0;
+  heavyGateData = doc.exists ? doc.data() : {};
+  var last = heavyGateData.lastRunAt || 0;
   if(Date.now() - last < HEAVY_INTERVAL_MIN * 60 * 1000) return false;
   await ref.set({ lastRunAt: Date.now() }, { merge: true });
   return true;
+}
+
+// ---- Auto "ขาดงาน" (absent) status ----
+// The app shows/filters/counts an attendance status "ขาดงาน" (= workday, no scan at all, no approved leave),
+// but nothing ever wrote it, so absent days just showed "ไม่มีข้อมูล". Once a day (first run at/after
+// NIGHT_PAUSE_END_MIN, i.e. ~05:30 Thai) this writes it for each finished day since the last one done —
+// "yesterday" is used, never today, so late/overnight shifts (scan-out allowed up to 6 h after shift end)
+// are long over. Only creates a record when the employee has NO attendance doc for that date at all, so it
+// never overwrites a scan or a leave. A leave approved later still works: setLeaveStatus() in the app
+// updates the existing doc's status to the leave type. Progress is kept in system/telegramHeavyGate
+// (absentDoneDate), which shouldRunHeavy() already reads every run — no extra read per run.
+var ABSENT_START_DATE = "2026-12-08"; // never backfill before the day this feature was requested
+var ABSENT_MAX_DAYS_PER_RUN = 7;      // catch-up cap if the bot was down for a while
+function addDaysISO(dateISO, n){
+  var p = dateISO.split("-");
+  var d = new Date(Date.UTC(+p[0], +p[1]-1, +p[2] + n));
+  return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+}
+async function processAbsences(empSnap){
+  if(!heavyGateData) return;                       // gate doc not read this run (error) — try next run
+  if(nowMinutes() < NIGHT_PAUSE_END_MIN) return;   // 00:00–05:29: yesterday's overnight scan-outs may still come in
+  var yesterday = addDaysISO(todayISO(), -1);
+  var from = heavyGateData.absentDoneDate ? addDaysISO(heavyGateData.absentDoneDate, 1) : ABSENT_START_DATE;
+  if(from < ABSENT_START_DATE) from = ABSENT_START_DATE;
+  if(from > yesterday) return;                     // already done — the usual case, zero reads
+  var dates = [];
+  for(var d = from; d <= yesterday && dates.length < ABSENT_MAX_DAYS_PER_RUN; d = addDaysISO(d, 1)) dates.push(d);
+
+  for(var i = 0; i < dates.length; i++){
+    var date = dates[i];
+    var res = await Promise.all([
+      db.collection("attendance").where("date", "==", date).get(),
+      db.collection("shiftOverrides").where("date", "==", date).get(),
+      db.collection("holidays").where("date", "==", date).get(),
+      db.collection("leaves").where("end", ">=", date).get()
+    ]);
+    var hasRec = {};
+    res[0].forEach(function(doc){ hasRec[doc.data().empId] = true; });
+    var overridesByKey = {};
+    res[1].forEach(function(doc){ var o = doc.data(); overridesByKey[o.empId + "_" + o.date] = o; });
+    var holidaySet = {};
+    res[2].forEach(function(doc){ holidaySet[doc.data().date] = true; });
+    var onLeave = {};
+    res[3].forEach(function(doc){
+      var l = doc.data();
+      if(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end) onLeave[l.empId] = true;
+    });
+    // start of that Thai day, as a real instant — someone added to the system during/after that day
+    // (first day, onboarding) isn't counted absent for it
+    var p = date.split("-");
+    var dayStartMs = Date.UTC(+p[0], +p[1]-1, +p[2]) - THAI_OFFSET_MS;
+
+    var toWrite = [];
+    empSnap.forEach(function(doc){
+      var emp = Object.assign({ id: doc.id }, doc.data());
+      if(emp.active === false) return;
+      if(emp.role === "ceo") return;                                   // CEOs don't scan
+      if(doc.createTime && doc.createTime.toMillis() >= dayStartMs) return;
+      if(emp.dailyOnly && !overridesByKey[emp.id + "_" + date]) return; // daily worker with no shift that day
+      if(isDayOff(emp, date, overridesByKey, holidaySet)) return;
+      if(onLeave[emp.id]) return;
+      if(hasRec[emp.id]) return;                                       // any record (scan, leave, earlier run) — leave it alone
+      var eff = effectiveShift(emp, overridesByKey, date);
+      if(eff.winStart == null && eff.winEnd == null) return;           // no working hours set at all
+      toWrite.push({
+        empId: emp.id, date: date, checkIn: null, checkOut: null, status: "ขาดงาน",
+        locId: null, note: "ระบบบันทึกอัตโนมัติ: ไม่สแกนเข้างานและไม่มีใบลา", checkInPhoto: null, checkOutPhoto: null,
+        autoAbsent: true
+      });
+    });
+    // Fixed doc id + create() (fails with ALREADY_EXISTS, gRPC code 6, instead of overwriting): two runs can
+    // overlap (cron-job.org/VPS dispatch + schedule, no workflow concurrency), and both may read the same
+    // absentDoneDate — this way the second one just skips instead of adding a duplicate "ขาดงาน" doc.
+    // One doc at a time (not one batch) so a single conflict doesn't fail everyone else's write.
+    var n = 0, failed = false;
+    await Promise.all(toWrite.map(function(rec){
+      return db.collection("attendance").doc("absent_" + rec.empId + "_" + rec.date).create(rec)
+        .then(function(){ n++; })
+        .catch(function(e){
+          if(e && e.code === 6) return; // already written by an overlapping run
+          failed = true; console.error("absent write error", rec.empId, rec.date, e);
+        });
+    }));
+    if(failed) return; // leave absentDoneDate as is — the next run retries this date (written ones skip via code 6 / hasRec)
+    await db.collection("system").doc("telegramHeavyGate").set({ absentDoneDate: date }, { merge: true });
+    heavyGateData.absentDoneDate = date;
+    console.log("absent marked for " + date + ": " + n);
+  }
 }
 
 (async function main(){
@@ -931,6 +1021,10 @@ async function shouldRunHeavy(){
   try{
     runHeavy = await shouldRunHeavy();
   }catch(e){ console.error("heavy gate error", e); }
+
+  try{
+    await processAbsences(empSnap);
+  }catch(e){ console.error("absent marking error", e); }
 
   try{
     await processLiveLate(empSnap);
