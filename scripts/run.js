@@ -722,6 +722,60 @@ async function processOtNotifications(empSnap){
   await Promise.all(jobs);
 }
 
+// "ส่งให้ HR ตรวจ" button in the web app's ตารางเข้างาน tab (added 2026-12-09): a live team lead
+// creates one shiftReviewPings doc with notifiedAt:null. We tell HR (role hr/admin with Telegram)
+// ONCE per ping, no repeat reminders. Cheap: the query normally matches 0 docs (= 1 read per run).
+// Each doc is claimed first (update with lastUpdateTime precondition) so overlapping runs can't
+// both send it; several pings from the same lead in one run are merged into one message.
+var SHIFT_PING_ROLES = { hr: 1, admin: 1 };
+async function processShiftReviewPings(empSnap){
+  var snap = await db.collection("shiftReviewPings").where("notifiedAt", "==", null).limit(50).get();
+  if(snap.empty) return;
+
+  var empById = {};
+  var hrTargets = [];
+  empSnap.forEach(function(doc){
+    var e = Object.assign({ id: doc.id }, doc.data());
+    empById[e.id] = e;
+    if(SHIFT_PING_ROLES[e.role] && e.active !== false && e.telegramChatId) hrTargets.push(e);
+  });
+
+  var byLead = {};
+  for(var i = 0; i < snap.docs.length; i++){
+    var doc = snap.docs[i];
+    try{
+      await doc.ref.update({ notifiedAt: new Date().toISOString() }, { lastUpdateTime: doc.updateTime });
+    }catch(e){
+      if(e && e.code === 9) continue; // FAILED_PRECONDITION: another run already claimed it
+      console.error("shift ping claim error", doc.id, e);
+      continue;
+    }
+    var p = doc.data();
+    var g = byLead[p.requestedBy] || (byLead[p.requestedBy] = { count: 0, dateFrom: p.dateFrom, dateTo: p.dateTo });
+    g.count = Math.max(g.count, p.count || 0); // the latest press already counts every pending entry
+    if(p.dateFrom < g.dateFrom) g.dateFrom = p.dateFrom;
+    if(p.dateTo > g.dateTo) g.dateTo = p.dateTo;
+  }
+
+  function shortDate(iso){ var p = String(iso || "").split("-"); return p.length === 3 ? (+p[2]) + "/" + (+p[1]) : iso; }
+
+  var jobs = [];
+  Object.keys(byLead).forEach(function(uid){
+    var g = byLead[uid];
+    var lead = empById[uid];
+    var name = lead ? (lead.nickname || lead.name) : "หัวหน้าทีมไลฟ์";
+    var range = g.dateFrom === g.dateTo ? shortDate(g.dateFrom) : shortDate(g.dateFrom) + " – " + shortDate(g.dateTo);
+    var text = "🕘 " + name + " ลงเวลาเข้างานทีมไลฟ์เสร็จแล้ว " + g.count + " รายการ (วันที่ " + range + ")\n" +
+      "รอ HR ตรวจ — เข้าแอป HR Betafit แท็บ \"ตารางเข้างาน\" เพื่อกดนำไปใช้ครับ";
+    if(!hrTargets.length) console.error("shift ping: no HR with Telegram to notify");
+    hrTargets.forEach(function(t){
+      jobs.push(tgCall("sendMessage", { chat_id: t.telegramChatId, text: text }).catch(function(e){ console.error("shift ping send error", t.id, e); }));
+    });
+    console.log("shift ping sent for " + uid + ": " + g.count + " items to " + hrTargets.length + " HR");
+  });
+  await Promise.all(jobs);
+}
+
 // Separate from the functions above — notifies every connected, active employee once per new
 // company announcement (dedup via telegramAnnouncementNotified, keyed by announcement+employee).
 async function processAnnouncementNotifications(empSnap){
@@ -1030,6 +1084,10 @@ async function processAbsences(empSnap){
     await processLiveLate(empSnap);
   }catch(e){ console.error("live late error", e); }
 
+  try{
+    await processShiftReviewPings(empSnap);
+  }catch(e){ console.error("shift review ping error", e); }
+
   if(runHeavy){
     try{
       await Promise.all([
@@ -1039,7 +1097,8 @@ async function processAbsences(empSnap){
         pruneStale("telegramAnnouncementNotified", "sentAt"),
         pruneStale("telegramOtNotified", "sentAt"),
         pruneStale("telegramLiveLateNotified", "sentAt"),
-        pruneStale("telegramReminders", "sentAt")
+        pruneStale("telegramReminders", "sentAt"),
+        pruneStale("shiftReviewPings", "notifiedAt") // only already-notified pings (null never matches "<")
       ]);
     }catch(e){ console.error("prune error", e); }
     try{
