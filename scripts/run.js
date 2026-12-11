@@ -86,9 +86,17 @@ function effectiveShift(emp, overridesByKey, dateISO){
   return {
     winStart: (o && o.winStart != null) ? o.winStart : emp.winStart,
     winEnd: (o && o.winEnd != null) ? o.winEnd : emp.winEnd,
+    reqHours: (o && o.reqHours != null) ? o.reqHours : emp.reqHours,
     overridden: !!o
   };
 }
+
+// ลาครึ่งวัน (2026-12-11) — กติกาเดียวกับแอป isHalfLeaveDoc(): half เป็น "เช้า"/"บ่าย" และวันเดียว (start===end)
+// ใบที่ไม่ผ่านกติกานี้ (เช่นใบหลายวันที่ใส่ half มา) ถือเป็นลาเต็มวันตามเดิม
+var HALF_PARTS = { "เช้า": 1, "บ่าย": 1 };
+function isHalfLeaveDoc(l){ return !!(l && HALF_PARTS[l.half] && l.start && l.start === l.end); }
+// ครึ่งกะเป็นนาที (ชม.ทำงาน/2) — ใช้เลื่อนเวลาเตือนเข้างานของคนลาครึ่งเช้า แบบเดียวกับเส้นสายในแอป
+function halfShiftMin(eff){ return Math.round((eff.reqHours || 8) * 60 / 2); }
 
 // Mirrors the main app's isDayOff(emp, d) (faceclock-firebase.html) — a day is off when an explicit
 // shiftOverride says so, else when it's a company holiday, else when it matches the employee's weekly
@@ -124,10 +132,13 @@ async function processReminders(empSnap){
   ]);
   var overSnap = results[0], attSnap = results[1], remindedSnap = results[2], holidaySnap = results[3], leaveSnap = results[4];
   // คนที่ลาวันนี้ (ใบลาอนุมัติแล้ว) — ไม่ต้องเตือนสแกน และไม่นับว่าขาดสแกน (เดิมไม่ได้เช็ค ทำให้คนลาโดนเตือนทุกวัน)
-  var onLeaveToday = {};
+  // ใบลาครึ่งวัน → halfToday[empId] = "เช้า"/"บ่าย" (ไม่ข้ามทั้งวัน) · ใบเต็มวันมาก่อนเสมอ
+  var onLeaveToday = {}, halfToday = {};
   leaveSnap.forEach(function(doc){
     var l = doc.data();
-    if(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end) onLeaveToday[l.empId] = true;
+    if(!(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end)) return;
+    if(isHalfLeaveDoc(l)) halfToday[l.empId] = l.half;
+    else onLeaveToday[l.empId] = true;
   });
 
   var empById = {};
@@ -185,6 +196,10 @@ async function processReminders(empSnap){
     var eff = effectiveShift(emp, overridesByKey, date);
     var rec = attByEmp[emp.id];
     var checkinLimit = emp.shift === "fixed" ? eff.winStart : eff.winEnd;
+    // ลาครึ่งวัน: จากใบลาที่อนุมัติแล้ว หรือที่แอดมินบันทึกแทนใน attendance (halfLeave/halfPart)
+    var half = halfToday[emp.id] || (rec && rec.halfLeave && HALF_PARTS[rec.halfPart] ? rec.halfPart : null);
+    // ลาครึ่งเช้า → เตือนเข้างานตอนครึ่งกะ (เส้นเดิม + ชม.ทำงาน/2)
+    if(half === "เช้า" && checkinLimit != null) checkinLimit += halfShiftMin(eff);
 
     // check-in reminders (only while not checked in yet today)
     if((!rec || !rec.checkIn) && checkinLimit != null){
@@ -197,7 +212,8 @@ async function processReminders(empSnap){
     }
 
     // check-out reminders (only for fixed-schedule shifts; flex shifts have no fixed checkout deadline)
-    if(emp.shift === "fixed" && rec && rec.checkIn && !rec.checkOut && eff.winEnd != null){
+    // ลาครึ่งบ่าย → ไม่เตือนสแกนออก (กลับตั้งแต่ครึ่งกะ)
+    if(half !== "บ่าย" && emp.shift === "fixed" && rec && rec.checkIn && !rec.checkOut && eff.winEnd != null){
       if(nowMin >= eff.winEnd - BEFORE_LEAD_MIN && nowMin < eff.winEnd){
         remind(emp, "out_before", "⏰ ใกล้ถึงเวลาเลิกงานแล้วนะครับ อย่าลืมสแกนหน้าออกงาน!");
       }
@@ -893,7 +909,8 @@ async function processLiveLate(empSnap){
   var jobs = [];
   late.forEach(function(s){
     var emp = empById[s.empId];
-    var onLeave = leaves.some(function(l){ return l.empId === s.empId && l.start <= s.date && s.date <= (l.end || l.start); });
+    // ใบลาครึ่งวันไม่ข้ามการเตือนไลฟ์ (เตือนตามตารางไลฟ์ปกติ — ถ้าไม่ไลฟ์รอบนั้น หัวหน้าทีมลบรอบออก)
+    var onLeave = leaves.some(function(l){ return l.empId === s.empId && !isHalfLeaveDoc(l) && l.start <= s.date && s.date <= (l.end || l.start); });
     if(onLeave || isDayOff(emp, s.date, overridesByKey, holidaySet)) return;
 
     var name = emp.nickname || emp.name;
@@ -1001,10 +1018,12 @@ async function processAbsences(empSnap){
     res[1].forEach(function(doc){ var o = doc.data(); overridesByKey[o.empId + "_" + o.date] = o; });
     var holidaySet = {};
     res[2].forEach(function(doc){ holidaySet[doc.data().date] = true; });
-    var onLeave = {};
+    var onLeave = {}, halfLeaveDay = {};
     res[3].forEach(function(doc){
       var l = doc.data();
-      if(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end) onLeave[l.empId] = true;
+      if(!(l.status === "อนุมัติแล้ว" && l.start <= date && date <= l.end)) return;
+      if(isHalfLeaveDoc(l)) halfLeaveDay[l.empId] = l.half; // ลาครึ่งวันแต่ไม่มาเลย → ยังลงขาดงาน (แอปนับขาด 0.5 / ลา 0.5)
+      else onLeave[l.empId] = true;
     });
     // start of that Thai day, as a real instant — someone added to the system during/after that day
     // (first day, onboarding) isn't counted absent for it
@@ -1025,7 +1044,10 @@ async function processAbsences(empSnap){
       if(eff.winStart == null && eff.winEnd == null) return;           // no working hours set at all
       toWrite.push({
         empId: emp.id, date: date, checkIn: null, checkOut: null, status: "ขาดงาน",
-        locId: null, note: "ระบบบันทึกอัตโนมัติ: ไม่สแกนเข้างานและไม่มีใบลา", checkInPhoto: null, checkOutPhoto: null,
+        locId: null, note: halfLeaveDay[emp.id]
+          ? "ระบบบันทึกอัตโนมัติ: มีใบลาครึ่งวัน (" + halfLeaveDay[emp.id] + ") แต่ไม่สแกนเข้างานอีกครึ่งวัน"
+          : "ระบบบันทึกอัตโนมัติ: ไม่สแกนเข้างานและไม่มีใบลา",
+        checkInPhoto: null, checkOutPhoto: null,
         autoAbsent: true
       });
     });
