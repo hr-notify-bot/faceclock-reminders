@@ -247,6 +247,25 @@ var HR_ROLES = { hr: 1, admin: 1, ceo: 1 };
 // whether they're the direct approver at that stage — the original owner plus both CEO accounts.
 var CC_UIDS = ["DRcDoZia2uQmxvYXN5cM61JX5h23", "ExsAKxYnBDbxPnOjIskDCkUmh0x2", "UsPXNk2TjLhD4uWZa5jYGyDJtCm2"];
 
+// Approval-chain marks (user asked 2026-12-14): every leave / self-swap / OT message shows each stage
+// with ✅ / ⏳ / ❌ / ➖. The app doesn't record WHO pressed approve, so the stages are inferred from
+// status + whether the requester has a supervisorId (user chose "ดูจากสถานะ"): reaching
+// "รออนุมัติ (HR)" with a supervisor = the team lead approved. On "ไม่อนุมัติ" we can't tell which
+// stage rejected, so it's one ❌ line.
+function approvalChainLines(status, requester, empById){
+  var sup = requester && requester.supervisorId ? empById[requester.supervisorId] : null;
+  var supLabel = sup ? ("หัวหน้าทีม (" + (sup.nickname || sup.name || "-") + ")") : null;
+  if(status === "ไม่อนุมัติ") return "❌ ไม่อนุมัติ";
+  var lead, hr;
+  if(!supLabel) lead = "➖ ไม่มีหัวหน้าทีม — ส่งตรงถึง HR";
+  else if(status === "รออนุมัติ (หัวหน้าทีม)") lead = "⏳ " + supLabel + ": รออนุมัติ";
+  else lead = "✅ " + supLabel + ": อนุมัติแล้ว";
+  if(status === "อนุมัติแล้ว") hr = "✅ HR: อนุมัติแล้ว";
+  else if(status === "รออนุมัติ (HR)" || !supLabel) hr = "⏳ HR: รออนุมัติ";
+  else hr = "▫️ HR: รอหลังหัวหน้าทีมอนุมัติ";
+  return lead + "\n" + hr;
+}
+
 // ---- Reading only what's needed (instead of .get() on whole collections every run) ----
 // Each approval-type collection (leaves, swapRequests, selfSwapRequests, otRequests) is read as:
 //   (1) docs created in the last LOOKBACK_DAYS (date-field range query), processed as before; plus
@@ -381,9 +400,10 @@ async function processLeaveNotifications(empSnap){
   // re-notify any of them while still reaching the rest of CC_UIDS.
   function notifyTarget(lv, target, requesterName, stageText, ccStageText, excludeIds){
     var range = lv.start === lv.end ? lv.start : (lv.start + " – " + lv.end);
-    var text = "📋 " + requesterName + " ยื่น" + lv.type + " (" + range + ")\nเหตุผล: " + (lv.reason || "-") + "\n" + stageText + " — เข้าแอป FaceClock HR เพื่ออนุมัติครับ";
+    var chain = approvalChainLines(lv.status, empById[lv.empId], empById);
+    var text = "📋 " + requesterName + " ยื่น" + lv.type + " (" + range + ")\nเหตุผล: " + (lv.reason || "-") + "\n" + chain + "\n👉 " + stageText + " — เข้าแอป FaceClock HR เพื่ออนุมัติครับ";
     sendAndMark(lv, target.telegramChatId, target.id, text);
-    var ccText = "📋 " + requesterName + " ยื่น" + lv.type + " (" + range + ")\nเหตุผล: " + (lv.reason || "-") + "\nสถานะ: " + ccStageText;
+    var ccText = "📋 " + requesterName + " ยื่น" + lv.type + " (" + range + ")\nเหตุผล: " + (lv.reason || "-") + "\n" + chain + "\nสถานะ: " + ccStageText;
     ccOwner(lv, ccText, excludeIds || [target.id]);
   }
 
@@ -394,9 +414,11 @@ async function processLeaveNotifications(empSnap){
     var text = lv.status === "อนุมัติแล้ว"
       ? ("✅ ใบลา" + lv.type + " (" + range + ") ของคุณได้รับการอนุมัติแล้วครับ")
       : ("❌ ใบลา" + lv.type + " (" + range + ") ของคุณไม่ได้รับการอนุมัติครับ");
+    var chain = approvalChainLines(lv.status, requester, empById);
+    text += "\n" + chain;
     if(requester.telegramChatId) sendAndMark(lv, requester.telegramChatId, requester.id, text);
     var requesterName = requester.nickname || requester.name;
-    ccOwner(lv, (lv.status === "อนุมัติแล้ว" ? "✅ " : "❌ ") + requesterName + " — ใบลา" + lv.type + " (" + range + ") " + (lv.status === "อนุมัติแล้ว" ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ"), [requester.id]);
+    ccOwner(lv, (lv.status === "อนุมัติแล้ว" ? "✅ " : "❌ ") + requesterName + " — ใบลา" + lv.type + " (" + range + ") " + (lv.status === "อนุมัติแล้ว" ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ") + "\n" + chain, [requester.id]);
   }
 
   leaveSnap.forEach(function(doc){
@@ -583,9 +605,10 @@ async function processSelfSwapNotifications(empSnap){
   // function in processLeaveNotifications() for why the CC copy can't just reuse the "รอคุณอนุมัติ..." text.
   function notifyTarget(r, target, requesterName, stageText, ccStageText, excludeIds){
     var range = "หยุด " + r.myDate + " / ทำงานแทน " + r.theirDate;
-    var text = "🔁 " + requesterName + " ขอเปลี่ยนวันหยุดของตัวเอง (" + range + ")\nเหตุผล: " + (r.reason || "-") + "\n" + stageText + " — เข้าแอป FaceClock HR เพื่ออนุมัติครับ";
+    var chain = approvalChainLines(r.status, empById[r.empId], empById);
+    var text = "🔁 " + requesterName + " ขอเปลี่ยนวันหยุดของตัวเอง (" + range + ")\nเหตุผล: " + (r.reason || "-") + "\n" + chain + "\n👉 " + stageText + " — เข้าแอป FaceClock HR เพื่ออนุมัติครับ";
     if(target.telegramChatId) sendAndMark(r, target.telegramChatId, target.id, text);
-    var ccText = "🔁 " + requesterName + " ขอเปลี่ยนวันหยุดของตัวเอง (" + range + ")\nเหตุผล: " + (r.reason || "-") + "\nสถานะ: " + ccStageText;
+    var ccText = "🔁 " + requesterName + " ขอเปลี่ยนวันหยุดของตัวเอง (" + range + ")\nเหตุผล: " + (r.reason || "-") + "\n" + chain + "\nสถานะ: " + ccStageText;
     ccOwner(r, ccText, excludeIds || [target.id]);
   }
 
@@ -594,9 +617,11 @@ async function processSelfSwapNotifications(empSnap){
     var text = r.status === "อนุมัติแล้ว"
       ? ("✅ คำขอเปลี่ยนวันหยุดของคุณ (" + range + ") ได้รับการอนุมัติแล้วครับ")
       : ("❌ คำขอเปลี่ยนวันหยุดของคุณ (" + range + ") ไม่ได้รับการอนุมัติครับ");
+    var chain = approvalChainLines(r.status, requester, empById);
+    text += "\n" + chain;
     if(requester.telegramChatId) sendAndMark(r, requester.telegramChatId, requester.id, text);
     var requesterName = requester.nickname || requester.name;
-    ccOwner(r, (r.status === "อนุมัติแล้ว" ? "✅ " : "❌ ") + requesterName + " — คำขอเปลี่ยนวันหยุด (" + range + ") " + (r.status === "อนุมัติแล้ว" ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ"), [requester.id]);
+    ccOwner(r, (r.status === "อนุมัติแล้ว" ? "✅ " : "❌ ") + requesterName + " — คำขอเปลี่ยนวันหยุด (" + range + ") " + (r.status === "อนุมัติแล้ว" ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ") + "\n" + chain, [requester.id]);
   }
 
   reqSnap.forEach(function(doc){
@@ -692,8 +717,8 @@ async function processOtNotifications(empSnap){
   }
 
   function notifyTarget(ot, target, requesterName, stageText, ccStageText, excludeIds){
-    var head = "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-");
-    sendAndMark(ot, target.telegramChatId, target.id, head + "\n" + stageText + " — เข้าแอป HR Betafit แท็บ OT เพื่ออนุมัติครับ");
+    var head = "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-") + "\n" + approvalChainLines(ot.status, empById[ot.empId], empById);
+    sendAndMark(ot, target.telegramChatId, target.id, head + "\n👉 " + stageText + " — เข้าแอป HR Betafit แท็บ OT เพื่ออนุมัติครับ");
     ccOwner(ot, head + "\nสถานะ: " + ccStageText, excludeIds || [target.id]);
   }
 
@@ -702,9 +727,11 @@ async function processOtNotifications(empSnap){
     var text = ok
       ? ("✅ คำขอ " + otDesc(ot) + " ของคุณได้รับการอนุมัติแล้วครับ")
       : ("❌ คำขอ " + otDesc(ot) + " ของคุณไม่ได้รับการอนุมัติครับ");
+    var chain = approvalChainLines(ot.status, requester, empById);
+    text += "\n" + chain;
     if(requester.telegramChatId) sendAndMark(ot, requester.telegramChatId, requester.id, text);
     var requesterName = requester.nickname || requester.name;
-    ccOwner(ot, (ok ? "✅ " : "❌ ") + requesterName + " — คำขอ " + otDesc(ot) + " " + (ok ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ"), [requester.id]);
+    ccOwner(ot, (ok ? "✅ " : "❌ ") + requesterName + " — คำขอ " + otDesc(ot) + " " + (ok ? "ได้รับการอนุมัติแล้ว" : "ไม่ได้รับการอนุมัติ") + "\n" + chain, [requester.id]);
   }
 
   otSnap.forEach(function(doc){
@@ -728,7 +755,7 @@ async function processOtNotifications(empSnap){
     if(requester.supervisorId){
       var supervisor = empById[requester.supervisorId];
       if(supervisor && supervisor.telegramChatId) notifyTarget(ot, supervisor, requesterName, "รอคุณอนุมัติในฐานะหัวหน้าทีม", "รอหัวหน้าทีมอนุมัติ");
-      else ccOwner(ot, "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-") + "\nสถานะ: รอหัวหน้าทีมอนุมัติ");
+      else ccOwner(ot, "⏱️ " + requesterName + " ขอทำ " + otDesc(ot) + "\nเหตุผล: " + (ot.reason || "-") + "\n" + approvalChainLines(ot.status, requester, empById) + "\nสถานะ: รอหัวหน้าทีมอนุมัติ");
     } else {
       var hrIds2 = hrTargets.map(function(t){ return t.id; });
       hrTargets.forEach(function(t){ notifyTarget(ot, t, requesterName, "ไม่มีหัวหน้าทีม รอคุณอนุมัติในฐานะ HR", "ไม่มีหัวหน้าทีม รอ HR อนุมัติ", hrIds2); });
