@@ -43,6 +43,31 @@ async function tgCall(method, params){
 // ข้อความถามผู้ช่วย HR ที่เก็บได้ในรอบนี้ (ตอบท้ายรอบใน assistant.js หลังงานแจ้งเตือนเสร็จ)
 var assistantQuestions = [];
 
+// เชื่อม Telegram ด้วยรหัสลับจากเว็บ (telegramLinks/{รหัส}) ใช้ได้ครั้งเดียว ภายใน 10 นาทีนับถึงเวลาที่กด Start
+// คืนข้อมูลพนักงานถ้าเชื่อมสำเร็จ หรือ null ถ้ารหัสใช้ไม่ได้ (รวมถึงลิงก์แบบเก่าที่ใช้รหัสพนักงาน)
+var LINK_TTL_MS = 10 * 60 * 1000;
+async function linkTelegram(code, msg){
+  if(!/^[0-9a-f]{48}$/.test(code)) return null;
+  var linkRef = db.collection("telegramLinks").doc(code);
+  return await db.runTransaction(async function(tx){
+    var link = await tx.get(linkRef);
+    if(!link.exists) return null;
+    var d = link.data(), empRef = db.collection("employees").doc(d.empId), emp = await tx.get(empRef);
+    tx.delete(linkRef);
+    if(!emp.exists || emp.data().active === false || msg.date * 1000 > d.createdAt.toMillis() + LINK_TTL_MS) return null;
+    // linked = บัญชีที่ยืนยันด้วยรหัสลับแล้ว ผู้ช่วย HR เชื่อเฉพาะบัญชีในนี้
+    var linked = {}; linked[d.empId] = msg.chat.id;
+    tx.update(empRef, { telegramChatId: msg.chat.id });
+    tx.set(db.collection("system").doc("telegramAssistant"), { linked: linked }, { merge: true });
+    return emp.data();
+  });
+}
+// ลบรหัสที่ไม่มีใครใช้ (เผื่อ 1 วัน เพราะบอทอาจอ่านข้อความช้า)
+async function cleanOldLinks(){
+  var old = await db.collection("telegramLinks").where("createdAt", "<", new Date(Date.now() - 24 * 60 * 60 * 1000)).limit(20).get();
+  await Promise.all(old.docs.map(function(d){ return d.ref.delete(); }));
+}
+
 async function processRegistrations(){
   var stateRef = db.collection("system").doc("telegramState");
   var stateDoc = await stateRef.get();
@@ -63,13 +88,11 @@ async function processRegistrations(){
       if(msg.chat.type === "private" && msg.from && msg.text.trim() && msg.text.trim().charAt(0) !== "/") assistantQuestions.push({ updateId: upd.update_id, chatId: msg.chat.id, fromId: msg.from.id, text: msg.text.trim() });
       continue;
     }
-    var empId = m[1];
-    var chatId = msg.chat.id;
-    var empRef = db.collection("employees").doc(empId);
-    var empDoc = await empRef.get();
-    if(empDoc.exists){
-      await empRef.update({ telegramChatId: chatId });
-      var emp = empDoc.data();
+    var chatId = msg.chat.id, emp = null;
+    if(msg.chat.type !== "private") continue; // เชื่อมได้เฉพาะแชทส่วนตัว
+    // log สาธารณะ: ห้ามพิมพ์ข้อความ error เพราะอาจมีรหัสลับอยู่ในนั้น
+    try{ emp = await linkTelegram(m[1], msg); }catch(e){ console.error("link error", e && e.code); }
+    if(emp){
       await tgCall("sendMessage", {
         chat_id: chatId,
         text: "เชื่อมต่อสำเร็จ! ✅\nคุณ (" + (emp.nickname || emp.name) + ") จะได้รับแจ้งเตือนก่อนเข้า-ออกงาน 5 นาทีจากบอทนี้ครับ"
@@ -77,7 +100,7 @@ async function processRegistrations(){
     } else {
       await tgCall("sendMessage", {
         chat_id: chatId,
-        text: "ไม่พบรหัสพนักงานนี้ในระบบ กรุณากดลิงก์เชื่อมต่อจากในแอป FaceClock HR อีกครั้งครับ"
+        text: "ลิงก์นี้ใช้ไม่ได้แล้ว (ใช้ได้ครั้งเดียวภายใน 10 นาที)\nกรุณาเข้าเว็บ hr.betafit.co.th กดรูปมุมขวาบน แล้วกดเชื่อม Telegram ใหม่อีกครั้งครับ"
       });
     }
   }
@@ -85,6 +108,7 @@ async function processRegistrations(){
   if(maxId !== lastUpdateId){
     await stateRef.set({ lastUpdateId: maxId }, { merge: true });
   }
+  try{ await cleanOldLinks(); }catch(e){ console.error("link cleanup error", e && e.code); }
 }
 
 function effectiveShift(emp, overridesByKey, dateISO){
@@ -1110,7 +1134,7 @@ async function runAssistant(empSnap, withCheck){
   if(withCheck){
     try{ await require("./assistant").dailyCheck(ctx, empSnap, CC_UIDS[0]); }catch(e){ console.error("daily check error", e && e.name, e && e.code); }
   }
-  try{ await require("./assistant").answerAll(ctx, empSnap, assistantQuestions, CC_UIDS[0]); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
+  try{ await require("./assistant").answerAll(ctx, empSnap, assistantQuestions); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
 }
 
 (async function main(){
@@ -1124,7 +1148,7 @@ async function runAssistant(empSnap, withCheck){
   var nm = nowMinutes();
   if(nm >= NIGHT_PAUSE_START_MIN && nm < NIGHT_PAUSE_END_MIN){
     console.log("night pause, skipping");
-    if(assistantQuestions.length){
+    if(assistantQuestions.length && process.env.ANTHROPIC_API_KEY){
       try{ await runAssistant(await db.collection("employees").get(), false); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
     }
     return;
