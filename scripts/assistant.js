@@ -314,16 +314,41 @@ function systemPrompt(asker, level, today){
 
 // ---------- สถานะของผู้ช่วย: system/telegramAssistant (เว็บอ่านไม่ได้ มีแต่บอท) ----------
 function stateRef(db){ return db.collection("system").doc("telegramAssistant"); }
-// จำบัญชี Telegram ตัวแรกของแต่ละคนไว้: ลิงก์ /start ใช้แค่รหัสพนักงาน คนอื่นที่รู้รหัสจึงผูกทับได้
-// ถ้าบัญชีเปลี่ยนไปจากที่จำไว้ ผู้ช่วยจะไม่ตอบและไม่ส่งสรุปให้บัญชีใหม่
-async function syncPins(ctx, emps){
-  var ref = stateRef(ctx.db), doc = await ref.get(), st = doc.exists ? doc.data() : {}, pins = st.pins || {}, add = {};
-  emps.forEach(function(e){
-    var lv = levelOf(e, emps);
-    if(lv && OPEN_LEVELS[lv] && e.telegramChatId && pins[e.id] == null) add[e.id] = e.telegramChatId;
-  });
-  if(Object.keys(add).length){ await ref.set({ pins: add }, { merge: true }); st.pins = Object.assign({}, pins, add); }
+// ลิงก์ /start ใช้แค่รหัสพนักงาน คนอื่นที่รู้รหัสจึงผูก Telegram แทนกันได้ ผู้ช่วยจึงไม่เชื่อ telegramChatId เฉยๆ:
+//  - เจ้าของระบบ: จำบัญชีแรกไว้ใน pins
+//  - คนอื่นทุกคน: ต้องให้เจ้าของพิมพ์ "อนุญาต <รหัส>" ก่อน (approved) และถ้าบัญชีเปลี่ยนต้องอนุญาตใหม่
+function trustedChat(st, id, ownerId){ return id === ownerId ? (st.pins || {})[id] : (st.approved || {})[id]; }
+async function syncPins(ctx, emps, ownerId){
+  var ref = stateRef(ctx.db), doc = await ref.get(), st = doc.exists ? doc.data() : {}, today = ctx.today();
+  var owner = emps.filter(function(e){ return e.id === ownerId && levelOf(e, emps) === "all"; })[0];
+  if(owner && owner.telegramChatId && (st.pins || {})[ownerId] == null){
+    var p = {}; p[ownerId] = owner.telegramChatId;
+    await ref.set({ pins: p }, { merge: true }); st.pins = Object.assign({}, st.pins, p);
+  }
+  if(!owner || String(owner.telegramChatId) !== String((st.pins || {})[ownerId])) return st;
+  for(var i = 0; i < emps.length; i++){
+    var e = emps[i], lv = levelOf(e, emps), old = (st.requests || {})[e.id];
+    if(e.id === ownerId || !lv || !OPEN_LEVELS[lv] || !e.telegramChatId) continue;
+    if(String((st.approved || {})[e.id]) === String(e.telegramChatId)) continue;
+    if(old && (String(old.chat) === String(e.telegramChatId) || old.day === today)) continue; // แจ้งแล้ว / วันละครั้งต่อคน
+    var rq = {}; rq[e.id] = { chat: e.telegramChatId, day: today, code: String(require("crypto").randomInt(100000, 1000000)) };
+    await ref.set({ requests: rq }, { merge: true }); st.requests = Object.assign({}, st.requests, rq);
+    var c = await ctx.tgCall("getChat", { chat_id: e.telegramChatId }), t = (c && c.ok && c.result) || {};
+    await send(ctx, owner.telegramChatId, "🔐 " + label(e) + " (" + (e.role === "ceo" ? "CEO" : e.role) + ") ยังใช้ผู้ช่วย HR ไม่ได้จนกว่าคุณจะอนุญาต\nบัญชี Telegram ที่เชื่อมอยู่: " + ([t.first_name, t.last_name].filter(Boolean).join(" ") || "ไม่ทราบชื่อ") + (t.username ? " (@" + t.username + ")" : "") +
+      "\n\nถ้าเป็นบัญชีของ " + label(e) + " จริง พิมพ์ตอบว่า\nอนุญาต " + rq[e.id].code + "\n\nถ้าไม่แน่ใจ ถามเจ้าตัวก่อน ยังไม่ต้องตอบ");
+  }
   return st;
+}
+// เจ้าของพิมพ์ "อนุญาต 123456" — คืน true ถ้าเป็นคำสั่งนี้
+async function tryApprove(ctx, st, emps, asker, ownerId, q){
+  var m = q.text.match(/^อนุญาต\s*(\d{6})$/);
+  if(!m || asker.id !== ownerId) return false;
+  var id = Object.keys(st.requests || {}).filter(function(k){ return st.requests[k].code === m[1]; })[0], e = id && emps.filter(function(x){ return x.id === id; })[0];
+  if(!e || String(e.telegramChatId) !== String(st.requests[id].chat)){ await send(ctx, q.chatId, "รหัสนี้ใช้ไม่ได้แล้ว หรือบัญชี Telegram เปลี่ยนไปหลังส่งรหัส"); return true; }
+  var a = {}; a[id] = st.requests[id].chat;
+  await stateRef(ctx.db).set({ approved: a }, { merge: true }); st.approved = Object.assign({}, st.approved, a);
+  await send(ctx, q.chatId, "อนุญาตให้ " + label(e) + " ใช้ผู้ช่วย HR แล้ว ✅");
+  return true;
 }
 // จองคำถามก่อนตอบ: กันตอบซ้ำเมื่อบอทรันทับกัน และนับโควตา
 async function claim(ctx, q, asker, level, today){
@@ -381,9 +406,10 @@ async function send(ctx, chatId, text){
 }
 
 // questions: [{updateId, chatId, fromId, text}] จากแชทส่วนตัวเท่านั้น
-async function answerAll(ctx, empSnap, questions){
-  if(!questions.length || !(ctx.client || process.env.ANTHROPIC_API_KEY)) return;
-  var emps = empList(empSnap), st = await syncPins(ctx, emps), today = ctx.today();
+async function answerAll(ctx, empSnap, questions, ownerId){
+  if(!questions.length) return;
+  var hasKey = !!(ctx.client || process.env.ANTHROPIC_API_KEY);
+  var emps = empList(empSnap), st = await syncPins(ctx, emps, ownerId), today = ctx.today();
   for(var i = 0; i < questions.length; i++){
     var q = questions[i];
     // ต้องตรงทั้งบัญชีที่ผูกอยู่ตอนนี้และบัญชีที่จำไว้ครั้งแรก
@@ -391,10 +417,12 @@ async function answerAll(ctx, empSnap, questions){
     var mine = hit.filter(function(e){ var lv = levelOf(e, emps); return lv && OPEN_LEVELS[lv]; });
     if(mine.length !== 1 || String(q.fromId) !== String(q.chatId)) continue; // ยังไม่เปิดให้ระดับนี้ หรือไม่รู้ว่าเป็นใคร
     var asker = mine[0], level = levelOf(asker, emps);
-    if(String((st.pins || {})[asker.id]) !== String(q.chatId)){
-      await send(ctx, q.chatId, "บัญชี Telegram นี้ไม่ตรงกับบัญชีที่ลงทะเบียนไว้กับผู้ช่วย HR กรุณาติดต่อแอดมินครับ");
+    if(String(trustedChat(st, asker.id, ownerId)) !== String(q.chatId)){
+      if(hasKey) await send(ctx, q.chatId, "บัญชี Telegram นี้ยังไม่ได้รับอนุญาตให้ใช้ผู้ช่วย HR กรุณาติดต่อแอดมินครับ");
       continue;
     }
+    if(await tryApprove(ctx, st, emps, asker, ownerId, q)) continue;
+    if(!hasKey) continue;
     var meter = { usd: 0, calls: 0 }, turns = null;
     try{
       var c = await claim(ctx, q, asker, level, today);
@@ -465,9 +493,9 @@ function shortDate(iso){ var m = ["ม.ค.", "ก.พ.", "มี.ค.", "เม
 
 async function dailyCheck(ctx, empSnap, ownerId){
   var now = ctx.nowMinutes(), today = ctx.today(), emps = empList(empSnap);
-  var st = await syncPins(ctx, emps);
+  var st = await syncPins(ctx, emps, ownerId);
   if(now < CHECK_FROM_MIN || now >= CHECK_TO_MIN || st.checkDate === today) return;
-  var owner = emps.filter(function(e){ return e.id === ownerId && levelOf(e, emps) === "all"; })[0], chat = (st.pins || {})[ownerId];
+  var owner = emps.filter(function(e){ return e.id === ownerId && levelOf(e, emps) === "all"; })[0], chat = trustedChat(st, ownerId, ownerId);
   if(!owner || !chat || String(owner.telegramChatId) !== String(chat)) return;
   var text = await buildCheck(ctx, emps, today, st.month === today.slice(0, 7) ? st.usd : 0);
   // จองวันก่อนส่ง กันสองรอบที่รันทับกันส่งซ้ำ

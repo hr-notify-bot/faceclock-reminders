@@ -1110,7 +1110,7 @@ async function runAssistant(empSnap, withCheck){
   if(withCheck){
     try{ await require("./assistant").dailyCheck(ctx, empSnap, CC_UIDS[0]); }catch(e){ console.error("daily check error", e && e.name, e && e.code); }
   }
-  try{ await require("./assistant").answerAll(ctx, empSnap, assistantQuestions); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
+  try{ await require("./assistant").answerAll(ctx, empSnap, assistantQuestions, CC_UIDS[0]); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
 }
 
 (async function main(){
@@ -1124,7 +1124,7 @@ async function runAssistant(empSnap, withCheck){
   var nm = nowMinutes();
   if(nm >= NIGHT_PAUSE_START_MIN && nm < NIGHT_PAUSE_END_MIN){
     console.log("night pause, skipping");
-    if(assistantQuestions.length && process.env.ANTHROPIC_API_KEY){
+    if(assistantQuestions.length){
       try{ await runAssistant(await db.collection("employees").get(), false); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
     }
     return;
