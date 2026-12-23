@@ -40,6 +40,9 @@ async function tgCall(method, params){
   return json;
 }
 
+// ข้อความถามผู้ช่วย HR ที่เก็บได้ในรอบนี้ (ตอบท้ายรอบใน assistant.js หลังงานแจ้งเตือนเสร็จ)
+var assistantQuestions = [];
+
 async function processRegistrations(){
   var stateRef = db.collection("system").doc("telegramState");
   var stateDoc = await stateRef.get();
@@ -56,7 +59,10 @@ async function processRegistrations(){
     var msg = upd.message;
     if(!msg || !msg.text) continue;
     var m = msg.text.trim().match(/^\/start(?:@\S+)?\s+(\S+)/);
-    if(!m) continue;
+    if(!m){
+      if(msg.chat.type === "private" && msg.from && msg.text.trim() && msg.text.trim().charAt(0) !== "/") assistantQuestions.push({ updateId: upd.update_id, chatId: msg.chat.id, fromId: msg.from.id, text: msg.text.trim() });
+      continue;
+    }
     var empId = m[1];
     var chatId = msg.chat.id;
     var empRef = db.collection("employees").doc(empId);
@@ -1098,6 +1104,15 @@ async function processAbsences(empSnap){
   }
 }
 
+// ผู้ช่วย HR (assistant.js): โหลดเฉพาะตอนใช้และครอบ try ไว้ทั้งหมด — พังยังไงก็ไม่กระทบการแจ้งเตือนเดิม
+async function runAssistant(empSnap, withCheck){
+  var ctx = { db: db, tgCall: tgCall, today: todayISO, nowMinutes: nowMinutes };
+  if(withCheck){
+    try{ await require("./assistant").dailyCheck(ctx, empSnap, CC_UIDS[0]); }catch(e){ console.error("daily check error", e && e.name, e && e.code); }
+  }
+  try{ await require("./assistant").answerAll(ctx, empSnap, assistantQuestions); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
+}
+
 (async function main(){
   try{
     await processRegistrations();
@@ -1107,7 +1122,13 @@ async function processAbsences(empSnap){
   // 5-minute run still cost ~80 reads (~1K/hour, ~6K/night). Only registrations keep running (1 read).
   // Ends at 05:30, not 06:00, so a 06:00 shift's "before" reminder window (from 05:50) is still caught.
   var nm = nowMinutes();
-  if(nm >= NIGHT_PAUSE_START_MIN && nm < NIGHT_PAUSE_END_MIN){ console.log("night pause, skipping"); return; }
+  if(nm >= NIGHT_PAUSE_START_MIN && nm < NIGHT_PAUSE_END_MIN){
+    console.log("night pause, skipping");
+    if(assistantQuestions.length && process.env.ANTHROPIC_API_KEY){
+      try{ await runAssistant(await db.collection("employees").get(), false); }catch(e){ console.error("assistant error", e && e.name, e && e.code); }
+    }
+    return;
+  }
 
   // employees is read by every function below — fetched once here and passed in, instead of each
   // function re-reading the whole collection independently (was 5x the necessary reads every run).
@@ -1176,4 +1197,6 @@ async function processAbsences(empSnap){
       await savePendingWatch();
     }catch(e){ console.error("pending watch save error", e); }
   }
+
+  await runAssistant(empSnap, true);
 })();
